@@ -238,6 +238,7 @@ def test_ci_scaffold_handles_only_repo_ci_configured():
 
 async def test_ci_scaffold_plan_creates_workflow_from_recognized_nextjs_stack(mock_site):
     routes = {
+        "/repos/octo/demo/contents/package-lock.json": _contents_response("l", "{}"),
         "/repos/octo/demo/contents/.github/workflows/ci.yml": (404, {}, ""),
         "/repos/octo/demo/contents/vercel.json": (404, {}, ""),
         "/repos/octo/demo/contents/next.config.ts": _contents_response("s", "export default {};\n"),

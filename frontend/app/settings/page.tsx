@@ -148,7 +148,13 @@ export default function SettingsPage() {
   }
 
   async function signOut() {
-    await logout();
+    try {
+      await logout();
+    } catch {
+      // Still signed in: leaving for /login would say otherwise.
+      setError("Couldn't sign you out. Check your connection and try again.");
+      return;
+    }
     router.replace("/login");
   }
 

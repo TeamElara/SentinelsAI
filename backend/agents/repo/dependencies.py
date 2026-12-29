@@ -13,6 +13,7 @@ as unverified instead of silently vanishing.
 """
 from __future__ import annotations
 
+import functools
 import json
 import re
 import tomllib
@@ -28,7 +29,7 @@ from scan_coverage import record
 OWASP_VULNERABLE_COMPONENTS = "A06:2021 - Vulnerable and Outdated Components"
 
 _OSV_URL = "https://api.osv.dev/v1/querybatch"
-_MAX_QUERIES = 500   # safety valve for a repo with an enormous lockfile
+_MAX_QUERIES = 1000   # the most OSV accepts in one batch
 _MAX_FINDINGS = 100
 
 
@@ -177,6 +178,27 @@ def _parse_pyproject_toml(text: str, source_file: str) -> list[Dependency]:
     return deps
 
 
+def _tolerant(parser: Callable[[str, str], list[Dependency]]) -> Callable[[str, str], list[Dependency]]:
+    """A manifest that parses but isn't shaped like one (a test fixture holding
+    `[]`, a list where a table belongs) is that file's problem. Without this it
+    ended the whole agent, hiding every other manifest's vulnerabilities."""
+
+    @functools.wraps(parser)
+    def parse(text: str, source_file: str) -> list[Dependency]:
+        try:
+            return parser(text, source_file)
+        except (AttributeError, TypeError, ValueError, RecursionError):
+            record(source_file, "unavailable", "Dependency file does not have the expected structure.")
+            return []
+
+    return parse
+
+
+_parse_requirements_txt = _tolerant(_parse_requirements_txt)
+_parse_package_json = _tolerant(_parse_package_json)
+_parse_package_lock_json = _tolerant(_parse_package_lock_json)
+_parse_pyproject_toml = _tolerant(_parse_pyproject_toml)
+
 _MANIFEST_PARSERS = {
     "requirements.txt": _parse_requirements_txt,
     "package.json": _parse_package_json,
@@ -208,6 +230,11 @@ def dependency_finding_id(dep: Dependency) -> str:
     name_slug = dep.name.replace("/", "-").lower()
     version_slug = dep.version.replace("/", "-")
     return f"dependency-{dep.ecosystem.lower()}-{name_slug}-{version_slug}-{file_slug}"
+
+
+def _directory(path: str) -> str:
+    """The folder a repo-relative path is in; "" for the root."""
+    return path.rpartition("/")[0]
 
 
 class DependenciesAgent(BaseRepoAgent):
@@ -249,12 +276,15 @@ class DependenciesAgent(BaseRepoAgent):
 
     def _collect_dependencies(self, context: RepoContext) -> list[Dependency]:
         deps: list[Dependency] = []
-        seen: set[tuple[str, str]] = set()
+        # Keyed by version too: one tree can hold several versions of a package,
+        # and the vulnerable one is often the nested copy.
+        seen: set[tuple[str, str, str]] = set()
+        # {directory: package names its lockfile resolves}
+        locked: dict[str, set[str]] = {}
 
         # Lockfiles first: a resolved, exact version beats a manifest's range
-        # for the *same* package name, so later manifest hits on a name
-        # already seen here are skipped rather than adding a second,
-        # less-precise entry for it.
+        # for the same package, so a manifest is skipped for names resolved by
+        # a lockfile beside it or above it (an npm workspace).
         for repo_file in context.files:
             if repo_file.path.rsplit("/", 1)[-1] != "package-lock.json":
                 continue
@@ -262,7 +292,8 @@ class DependenciesAgent(BaseRepoAgent):
             if text is None:
                 continue
             for dep in _parse_package_lock_json(text, repo_file.path):
-                key = (dep.ecosystem, dep.name)
+                locked.setdefault(_directory(repo_file.path), set()).add(dep.name)
+                key = (dep.ecosystem, dep.name, dep.version)
                 if key not in seen:
                     seen.add(key)
                     deps.append(dep)
@@ -276,7 +307,12 @@ class DependenciesAgent(BaseRepoAgent):
             if text is None:
                 continue
             for dep in parser(text, repo_file.path):
-                key = (dep.ecosystem, dep.name)
+                if dep.ecosystem == "npm" and any(
+                    dep.name in names and (not folder or f"{_directory(repo_file.path)}/".startswith(f"{folder}/"))
+                    for folder, names in locked.items()
+                ):
+                    continue
+                key = (dep.ecosystem, dep.name, dep.version)
                 if key in seen:
                     continue
                 if not dep.resolved:

@@ -30,9 +30,11 @@ import asyncio
 
 import re
 import time
+from weakref import WeakValueDictionary
 
 import httpx
 
+from github_api import GitHubUnavailable
 from models import (
     Finding,
     FilePatch,
@@ -240,7 +242,31 @@ def _check_budget(scan_id: str) -> None:
         )
 
 
+# A live apply checks "is there already a pull request?" and only records one
+# after GitHub has opened it. Two at once (a double click, two tabs) would both
+# pass the check and open two, so live applies for one scan take turns. One
+# process serves this app, so an in-memory lock is enough.
+_apply_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
 async def apply_fixes(
+    report: ScanReport,
+    user: User,
+    finding_keys: list[str],
+    dry_run: bool = True,
+    provider: TokenProvider | None = None,
+) -> FixApplyPreview | FixApplyResult:
+    """`_apply_fixes`, with live applies for the same scan run one at a time."""
+    if dry_run:
+        return await _apply_fixes(report, user, finding_keys, True, provider)
+    lock = _apply_locks.get(report.id)
+    if lock is None:
+        lock = _apply_locks[report.id] = asyncio.Lock()
+    async with lock:
+        return await _apply_fixes(report, user, finding_keys, False, provider)
+
+
+async def _apply_fixes(
     report: ScanReport,
     user: User,
     finding_keys: list[str],
@@ -348,7 +374,10 @@ async def apply_fixes(
         default_branch = repo_meta.get("default_branch") or "main"
         base_branch = url_ref or default_branch
 
-        await _check_drift(client, owner, repo, base_branch, patches)        # 5
+        try:
+            await _check_drift(client, owner, repo, base_branch, patches)    # 5
+        except GitHubUnavailable as exc:
+            raise ApplyError(exc.message, status=exc.status) from exc
         await asyncio.to_thread(_check_budget, report.id)                                             # 6
 
         branch = pr_body.branch_name(report.id, int(time.time()))
@@ -374,13 +403,19 @@ async def apply_fixes(
         if not BRANCH_PATTERN.match(branch) or branch == default_branch:
             raise ApplyError(f"Refusing to create branch {branch!r}.", status=500)
 
-        base_sha = await resolve_ref_sha(client, owner, repo, base_branch)
+        try:
+            base_sha = await resolve_ref_sha(client, owner, repo, base_branch)
+        except GitHubUnavailable as exc:
+            raise ApplyError(exc.message, status=exc.status) from exc
         if base_sha is None:
             raise ApplyError(
                 f"Could not resolve {base_branch!r} in {owner}/{repo}.", status=404
             )
 
-        files = [(patch.path, patch.new_content or "") for patch in patches]
+        files = [
+            (patch.path, None if patch.action == "delete" else patch.new_content or "")
+            for patch in patches
+        ]
         try:
             await commit_files(writer, base_branch, base_sha, branch, message, files)  # 9
         except GitHubWriteError as exc:

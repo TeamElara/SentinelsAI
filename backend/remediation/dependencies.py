@@ -174,7 +174,7 @@ def _rewrite_package_json_pin(content: str, name: str, old_version: str, new_ver
         if bare != old_version:
             continue
         section_dict[name] = f"{prefix}{new_version}"
-        return json.dumps(data, indent=2) + "\n"
+        return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
     return None
 

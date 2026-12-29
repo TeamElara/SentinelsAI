@@ -308,6 +308,22 @@ async def verify_finding(
     before = calculate_score(report.findings, report.url)
     after = calculate_score(others + result.findings, report.url)
 
+    # A check that couldn't run returns no finding either, and "couldn't look"
+    # must never read as "it's gone". Only this finding's own file and the
+    # vulnerability lookup count: some unrelated unreadable file elsewhere in
+    # the repository says nothing about this fix.
+    missed = next(
+        (c for c in result.coverage
+         if c.status in ("unavailable", "failed") and c.check in ("OSV lookup", finding.file_path)),
+        None,
+    )
+    if missed is not None and finding_key not in _failing_ids(result.findings):
+        raise VerifyError(
+            f"This couldn't be re-checked just now ({missed.reason}) Nothing can be "
+            "concluded about the fix. Try again in a few minutes.",
+            status=502,
+        )
+
     was_failing = _failing_ids([f for f in report.findings if f.agent == agent_cls.name])
     still = _failing_ids(result.findings)
 

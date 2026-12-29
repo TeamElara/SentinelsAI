@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 
-from models import Finding, ScanReport, ChecklistItem
+from models import Finding, ScanReport, ChecklistItem, Severity, Status
 
 # v3 (PLAN-v4 §V7): analyst prompt now splits findings into confirmed vs.
 # needs-verification (by confidence) and carries affected_url per line; chat
@@ -81,6 +81,14 @@ REPO_ANALYST_SYSTEM = (
 _MAX_FINDINGS_IN_ANALYST_PROMPT = 15
 
 
+def _worst_first(findings: list[Finding]) -> list[Finding]:
+    """Problems before passes, most severe first. Every prompt keeps only the
+    first N findings, and they arrive in agent order: without this a Critical
+    from a late agent could be cut in favour of fifteen checks that passed."""
+    rank = {severity: position for position, severity in enumerate(Severity)}
+    return sorted(findings, key=lambda f: (f.status == Status.PASS, rank[f.severity]))
+
+
 def _finding_line(finding: Finding) -> str:
     line = f"- [{finding.status.value.upper()}] {finding.severity.value}: {finding.title}"
     if finding.affected_url:
@@ -91,6 +99,7 @@ def _finding_line(finding: Finding) -> str:
 def build_analyst_messages(
     url: str, score: int, grade: str, findings: list[Finding]
 ) -> list[dict]:
+    findings = _worst_first(findings)
     # Split confirmed vs. needs-verification *before* truncating to the top
     # N, so a scan with 15+ confirmed findings doesn't silently push every
     # hedged one off the end of the prompt.
@@ -135,7 +144,7 @@ def build_repo_analyst_messages(
     the worst mistake is, not just what kind of mistake it is.
     """
     lines = [f"Repository: {repo_url}", f"Score: {score}/100 (grade {grade})", "", "Findings:"]
-    for finding in findings[:_MAX_FINDINGS_IN_ANALYST_PROMPT]:
+    for finding in _worst_first(findings)[:_MAX_FINDINGS_IN_ANALYST_PROMPT]:
         location = f" ({finding.file_path}:{finding.line})" if finding.file_path else ""
         lines.append(
             f"- [{finding.status.value.upper()}] {finding.severity.value}: "
@@ -266,7 +275,7 @@ def build_chat_messages(
 
     digest_lines.append("")
     digest_lines.append("Findings:")
-    for f in report.findings[:_MAX_CHAT_FINDINGS]:
+    for f in _worst_first(report.findings)[:_MAX_CHAT_FINDINGS]:
         line = f"  [{f.status.value.upper()}] {f.severity.value} — {f.title}"
         if f.affected_url:
             line += f" (on {f.affected_url})"

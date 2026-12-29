@@ -61,6 +61,29 @@ def _detect_family(dockerfile_text: str) -> str:
     return "alpine" if "alpine" in last_image.lower() else "debian"
 
 
+def _entrypoint_index(lines: list[str]) -> int | None:
+    """Where the shipped image's last CMD/ENTRYPOINT starts, or None.
+
+    Only the final stage counts, since an earlier stage's USER doesn't carry
+    over. A line that continues the one before it is skipped: the `CMD` of a
+    `HEALTHCHECK ... \\` is part of that instruction, and inserting there would
+    cut it in half.
+    """
+    found = None
+    continued = False
+    for i, line in enumerate(lines):
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue  # allowed inside a continued instruction, and ends nothing
+        if not continued:
+            if _FROM_RE.match(line):
+                found = None
+            elif _ENTRYPOINT_RE.match(line):
+                found = i
+        continued = text.endswith("\\")
+    return found
+
+
 class DockerRootUserFixer(Fixer):
     slug = "docker-root-user"
     display_name = "Add a non-root USER"
@@ -80,12 +103,11 @@ class DockerRootUserFixer(Fixer):
         if any(_USER_RE.match(line) for line in lines):
             return None  # already fixed since the scan ran
 
-        insert_at = None
-        for i, line in enumerate(lines):
-            if _ENTRYPOINT_RE.match(line):
-                insert_at = i  # keep updating -- we want the LAST match, not the first
+        insert_at = _entrypoint_index(lines)
         if insert_at is None:
             insert_at = len(lines)  # no CMD/ENTRYPOINT at all -- append at the end
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] += "\n"  # or the block would join the last instruction
 
         family = _detect_family(source.content)
         block = _USER_BLOCK_BY_FAMILY[family]
@@ -156,6 +178,13 @@ async def resolve_latest_digest(client: httpx.AsyncClient, repo: str) -> str | N
     confidently" case `WorkflowPinFixer.plan` already treats as a decline,
     not an error.
     """
+    try:
+        return await _resolve_latest_digest(client, repo)
+    except (httpx.HTTPError, ValueError):
+        return None  # unreachable, or an answer that isn't JSON
+
+
+async def _resolve_latest_digest(client: httpx.AsyncClient, repo: str) -> str | None:
     token_response = await client.get(
         _DOCKER_AUTH_URL,
         params={"service": "registry.docker.io", "scope": f"repository:{repo}:pull"},

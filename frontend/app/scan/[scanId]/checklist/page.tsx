@@ -62,6 +62,7 @@ export default function ChecklistPage() {
   useEffect(() => {
     fetchScan(scanId)
       .then((scan) => { setReport(scan); setItems(scan?.checklist ?? null); })
+      .catch(() => {}) // the empty state below covers it
       .finally(() => setLoading(false));
   }, [scanId]);
 

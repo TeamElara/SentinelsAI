@@ -153,8 +153,7 @@ class GitHubWriter:
 
         `entries` is `[{path, mode, type, sha}]`. Mode `100644` is a normal
         non-executable file — the only mode any fixer here produces. `sha` of
-        `None` on an entry means deletion, which no Stage A fixer emits, but
-        the shape is passed through unchanged so a later one can.
+        `None` on an entry deletes that path (removing a committed `.env`).
         """
         response = await self._request(
             "POST", "/git/trees", json={"base_tree": base_tree, "tree": entries}
@@ -247,11 +246,12 @@ async def commit_files(
     base_sha: str,
     branch: str,
     message: str,
-    files: list[tuple[str, str]],
+    files: list[tuple[str, str | None]],
 ) -> str:
     """The whole blob → tree → commit → ref sequence, in order.
 
-    `files` is `[(path, new_content)]`. `base_sha` is the commit the new branch
+    `files` is `[(path, new_content)]`, with `None` meaning "delete this
+    path" (an empty string is an empty *file*, not a deletion). `base_sha` is the commit the new branch
     grows from — resolved by the caller from `base_branch`, so this function
     never has to decide what "current" means.
 
@@ -264,7 +264,7 @@ async def commit_files(
 
     entries = []
     for path, content in files:
-        blob_sha = await writer.create_blob(content)
+        blob_sha = await writer.create_blob(content) if content is not None else None
         entries.append({"path": path, "mode": "100644", "type": "blob", "sha": blob_sha})
 
     tree_sha = await writer.create_tree(base_tree, entries)

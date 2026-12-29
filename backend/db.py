@@ -455,6 +455,14 @@ MIGRATIONS: list[tuple[int, str]] = [
 ]
 
 
+def _answers(conn) -> bool:
+    try:
+        conn.execute("SELECT 1").fetchone()
+        return True
+    except sqlite3.OperationalError:
+        return False
+
+
 def get_connection() -> sqlite3.Connection:
     """One connection per call — sqlite3 connections aren't safe to share
     across threads, and FastAPI can run request handlers on different
@@ -482,6 +490,12 @@ def get_connection() -> sqlite3.Connection:
             # ephemeral disk can weaken quotas, ownership or session revocation.
             from remote_db import connect
             conn = connect(url, token)
+            # An idle pooled connection can be dead already. Nothing of the
+            # caller's has run yet, so asking first and taking another is safe;
+            # a *new* connection that fails is a real outage and is raised below.
+            while conn.raw.reused and not _answers(conn):
+                conn.close()
+                conn = connect(url, token)
         else:
             DB_PATH.parent.mkdir(parents=True, exist_ok=True)
             # Native busy waits hold the GIL. Let the compatibility adapter

@@ -13,12 +13,14 @@ content.
 """
 from __future__ import annotations
 
+import asyncio
 import re
 from scan_coverage import record
 from dataclasses import dataclass
 from typing import Callable
 
-from agents.repo.base import BaseRepoAgent, RepoContext
+from agents.repo.base import BaseRepoAgent, RepoContext, RepoFile
+from agents.repo.secrets import redact_secrets
 from models import EvidenceKind, Finding, Severity, Status
 
 OWASP_INJECTION = "A03:2021 - Injection"
@@ -132,38 +134,49 @@ class PatternsAgent(BaseRepoAgent):
             if len(findings) >= _MAX_FINDINGS:
                 record("Pattern findings budget", "partial", "Finding limit reached before all files were checked.")
                 break
-            try:
-                text = repo_file.abs_path.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                record(repo_file.path, "unavailable", "Source file could not be read.")
-                continue
-
-            file_slug = repo_file.path.replace("/", "-")
-            for line_no, raw_line in enumerate(text.splitlines(), start=1):
-                line = raw_line.strip()
-                if not line:
-                    continue
-                for check in _PATTERN_CHECKS:
-                    if not check.matches(line):
-                        continue
-                    snippet = line if len(line) <= 200 else line[:200] + "..."
-                    findings.append(Finding(
-                        id=f"pattern-{check.slug}-{file_slug}-L{line_no}",
-                        title=f"{check.label} in {repo_file.path}",
-                        category="Code Patterns",
-                        severity=check.severity,
-                        status=Status.WARN,
-                        owasp=check.owasp,
-                        file_path=repo_file.path,
-                        line=line_no,
-                        evidence=f"{repo_file.path}:{line_no} -> {snippet}",
-                        description=check.description,
-                        remediation=check.remediation,
-                        evidence_items=[
-                            self.evidence(EvidenceKind.FILE_SNIPPET, check.label, f"{repo_file.path}:{line_no} -> {snippet}")
-                        ],
-                    ))
+            # On a worker thread for the same reason as the Secrets agent.
+            findings.extend(await asyncio.to_thread(self._scan_file, repo_file))
 
         if len(findings) > _MAX_FINDINGS:
             record("Pattern findings budget", "partial", "Finding limit truncated the output.")
         return findings[:_MAX_FINDINGS]
+
+    def _scan_file(self, repo_file: RepoFile) -> list[Finding]:
+        try:
+            text = repo_file.abs_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            record(repo_file.path, "unavailable", "Source file could not be read.")
+            return []
+
+        findings: list[Finding] = []
+        file_slug = repo_file.path.replace("/", "-")
+        for line_no, raw_line in enumerate(text.splitlines(), start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            for check in _PATTERN_CHECKS:
+                if not check.matches(line):
+                    continue
+                # The line is quoted for the pattern, but may hold a credential
+                # too, and a report never echoes one.
+                quoted = redact_secrets(line)
+                snippet = quoted if len(quoted) <= 200 else quoted[:200] + "..."
+                findings.append(Finding(
+                    id=f"pattern-{check.slug}-{file_slug}-L{line_no}",
+                    title=f"{check.label} in {repo_file.path}",
+                    category="Code Patterns",
+                    severity=check.severity,
+                    status=Status.WARN,
+                    owasp=check.owasp,
+                    file_path=repo_file.path,
+                    line=line_no,
+                    evidence=f"{repo_file.path}:{line_no} -> {snippet}",
+                    description=check.description,
+                    remediation=check.remediation,
+                    evidence_items=[
+                        self.evidence(EvidenceKind.FILE_SNIPPET, check.label, f"{repo_file.path}:{line_no} -> {snippet}")
+                    ],
+                ))
+                if len(findings) > _MAX_FINDINGS:
+                    return findings  # already more than the report will show
+        return findings

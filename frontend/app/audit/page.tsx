@@ -26,6 +26,9 @@ const ACTION_LABELS: Record<string, string> = {
   pr_opened: "Pull request opened",
   pr_merged: "Pull request merged",
   pr_failed: "Pull request failed",
+  pr_abandoned: "Pull request closed without merging",
+  scan_permission_confirmed: "Permission to scan confirmed",
+  domain_verified: "Domain verified",
   fix_verified: "Fix verified",
   fix_verified_unrecorded: "Verified (no open fix)",
 };
@@ -160,7 +163,11 @@ function AuditList() {
                     {row.scan_url ?? row.scan_id}
                   </Link>
                 ) : (
-                  "deleted scan"
+                  // Confirming permission or verifying a domain happens before any
+                  // scan exists, so only the other actions can have lost theirs.
+                  ["scan_permission_confirmed", "domain_verified"].includes(row.action)
+                    ? "account"
+                    : "deleted scan"
                 )}
                 {row.finding_key && <> {" · "}{row.finding_key}</>}
               </p>

@@ -88,6 +88,7 @@ def _serve(pipe, url, token, connector):
 
 class _Worker:
     def __init__(self, url, token):
+        self.used = False
         context = multiprocessing.get_context('spawn')
         self.pipe, child = context.Pipe()
         self.process = context.Process(target=_serve, args=(child, url, token, _native_connect), daemon=True)
@@ -225,6 +226,10 @@ class RemoteConnection:
     def __init__(self, pool):
         self.pool = pool
         self.worker = pool.acquire()
+        # Whether this worker has served an earlier lease. One that sat idle may
+        # have died, or had its connection dropped, without anyone noticing.
+        self.reused = self.worker.used
+        self.worker.used = True
         self.closed = False
         self.healthy = True
         self.lock = threading.Lock()

@@ -11,6 +11,7 @@ import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
 import {
+  ApiError,
   downloadReportPdf,
   fetchExportFormats,
   fetchFixSummary,
@@ -149,7 +150,10 @@ export default function ScanPage() {
   const [agentInfo, setAgentInfo] = useState<AgentInfo[]>([]);
   const [fixSummary, setFixSummary] = useState<FixSummary | null>(null);
   const [loading, setLoading] = useState(true);
-  const [notFound, setNotFound] = useState(false);
+  // Why there is no report to show: it isn't there (404), or it couldn't be
+  // loaded just now. Telling someone their scan "doesn't exist" because the
+  // server was restarting is worse than no message.
+  const [loadError, setLoadError] = useState<"missing" | "failed" | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const [pdfEnabled, setPdfEnabled] = useState(false);
@@ -180,7 +184,9 @@ export default function ScanPage() {
           setFixSummary(await fetchFixSummary(scanId));
         }
       })
-      .catch(() => setNotFound(true))
+      .catch((err: unknown) =>
+        setLoadError(err instanceof ApiError && err.status === 404 ? "missing" : "failed"),
+      )
       .finally(() => setLoading(false));
   }, [scanId]);
 
@@ -207,15 +213,17 @@ export default function ScanPage() {
     );
   }
 
-  if (notFound || !report) {
+  if (loadError || !report) {
     return (
       <div className="flex flex-1 items-center justify-center px-6 py-24">
         <div className="mx-auto max-w-md text-center">
           <p className="font-mono text-xs uppercase tracking-[0.35em] text-muted">
-            Not found
+            {loadError === "failed" ? "Unavailable" : "Not found"}
           </p>
           <p className="mt-4 font-display text-2xl">
-            This scan doesn&apos;t exist.
+            {loadError === "failed"
+              ? "This scan couldn't be loaded. Reload the page to try again."
+              : "This scan doesn't exist."}
           </p>
           <Link
             href="/"

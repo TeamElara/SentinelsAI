@@ -50,7 +50,12 @@ QUEUE_SECONDS = 20
 
 
 def get_usage(user: User = Depends(current_user)):
-    return usage_for(user.id)
+    from report.pdf import pdf_enabled
+    usage = usage_for(user.id)
+    if not pdf_enabled():
+        # Counting down PDFs nobody can make reads as a broken button.
+        usage["budgets"].pop("pdf", None)
+    return usage
 
 
 def _busy():
