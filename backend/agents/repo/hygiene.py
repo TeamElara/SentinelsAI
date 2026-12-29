@@ -198,7 +198,8 @@ class HygieneAgent(BaseRepoAgent):
             f.path.startswith(".github/workflows/") and f.path.rsplit("/", 1)[-1].rsplit(".", 1)[-1] in ("yml", "yaml")
             for f in context.files
         )
-        has_other_ci = bool(all_names & _CI_CONFIG_PATHS)
+        all_paths = {f.path.lower() for f in context.files}
+        has_other_ci = bool((all_names | all_paths) & _CI_CONFIG_PATHS)
         if has_workflow or has_other_ci:
             return Finding(
                 id="repo-ci-configured",

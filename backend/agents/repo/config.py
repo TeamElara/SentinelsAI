@@ -25,7 +25,9 @@ _SECRET_WORD_RE = re.compile(r"key|secret|token|password|pwd|credential|auth", r
 
 
 def _mask(value: str) -> str:
-    if len(value) <= 8:
+    # Unlike a provider key, this can be a short human password, and the first
+    # and last four characters of one of those are most of it.
+    if len(value) < 20:
         return "*" * len(value)
     return f"{value[:4]}...{value[-4:]}"
 

@@ -35,12 +35,16 @@ export function useSession(): SessionState {
 
   useEffect(() => {
     let cancelled = false;
-    fetchMe().then((result) => {
-      if (!cancelled) {
-        setUser(result);
-        setLoading(false);
-      }
-    });
+    fetchMe()
+      // A backend that can't be reached is not an answer to "who is this", but
+      // the page still has to stop waiting for one.
+      .catch(() => null)
+      .then((result) => {
+        if (!cancelled) {
+          setUser(result);
+          setLoading(false);
+        }
+      });
     return () => {
       cancelled = true;
     };

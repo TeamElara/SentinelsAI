@@ -165,8 +165,8 @@ export function AgentPeekDialog({
 
             {!result.error && problems.length > 0 && (
               <ul className="mt-6 space-y-2 border-t border-rule pt-6">
-                {problems.slice(0, 3).map((finding) => (
-                  <li key={finding.id} className="text-sm leading-relaxed text-parchment/85">
+                {problems.slice(0, 3).map((finding, i) => (
+                  <li key={`${finding.id}-${i}`} className="text-sm leading-relaxed text-parchment/85">
                     · {finding.title}
                   </li>
                 ))}

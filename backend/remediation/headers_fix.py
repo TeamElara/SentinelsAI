@@ -53,9 +53,28 @@ _VERCEL_SOURCE = "/(.*)"
 _NGINX_SERVER_RE = re.compile(r"^\s*server\s*\{")
 _NGINX_ADD_HEADER_RE = re.compile(r"^\s*add_header\s+([\w-]+)", re.MULTILINE)
 
-_NEXT_EXPORT_OBJECT_RE = re.compile(
-    r"^(module\.exports\s*=\s*\{|export\s+default\s*\{|const\s+\w+(?:\s*:\s*\w+)?\s*=\s*\{)"
-)
+_NEXT_EXPORT = r"^[ \t]*(?:module\.exports[ \t]*=|export[ \t]+default)[ \t]*"
+_NEXT_EXPORT_OBJECT_RE = re.compile(_NEXT_EXPORT + r"\{", re.MULTILINE)
+# `export default nextConfig`, or wrapped: `module.exports = withMDX(nextConfig)`.
+_NEXT_EXPORT_NAME_RE = re.compile(_NEXT_EXPORT + r"(?:\w+\()*(\w+)", re.MULTILINE)
+_NEXT_HAS_HEADERS_RE = re.compile(r"\bheaders\s*[(:]")
+
+
+def _next_config_brace(content: str) -> int | None:
+    """The index just past the `{` that opens the exported config object, or
+    None if it can't be found. The object is followed from the export, because
+    the first object literal in the file may be something else entirely."""
+    match = _NEXT_EXPORT_OBJECT_RE.search(content)
+    if match is None:
+        name = _NEXT_EXPORT_NAME_RE.search(content)
+        if name is None:
+            return None
+        match = re.search(
+            rf"^[ \t]*(?:const|let|var)[ \t]+{re.escape(name.group(1))}(?:\s*:\s*[\w.]+)?\s*=\s*\{{",
+            content,
+            re.MULTILINE,
+        )
+    return match.end() if match else None
 
 
 class SecurityHeaderFixer(Fixer):
@@ -126,7 +145,7 @@ class SecurityHeaderFixer(Fixer):
         if not added:
             return None  # every header this fixer knows about is already there
 
-        new_content = json.dumps(data, indent=2) + "\n"
+        new_content = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
         return make_patch(stack.path, "modify", stack.existing, new_content)
 
     def _plan_netlify(self, stack: StackResult):
@@ -178,21 +197,25 @@ class SecurityHeaderFixer(Fixer):
             return make_patch(stack.path, "create", None, _next_config_template())
 
         content = stack.existing.content
-        if "headers(" in content:
+        if _NEXT_HAS_HEADERS_RE.search(content):
             return None  # already has its own headers() -- too risky to merge into
 
-        lines = content.splitlines(keepends=True)
-        insert_at = None
-        for i, line in enumerate(lines):
-            if _NEXT_EXPORT_OBJECT_RE.match(line.strip()):
-                insert_at = i
-                break
-        if insert_at is None:
+        brace = _next_config_brace(content)
+        if brace is None:
             return None  # couldn't find the exported config object -- decline
 
+        # Right after the brace, whatever follows it: `{}` on one line is as
+        # common as an object that spans several.
         block = "".join(f"  {line}\n" for line in _next_headers_property().splitlines())
-        new_lines = lines[: insert_at + 1] + [block] + lines[insert_at + 1 :]
-        new_content = "".join(new_lines)
+        rest = content[brace:]
+        end_of_line = re.match(r"[ \t]*\r?\n", rest)
+        if end_of_line:
+            rest = rest[end_of_line.end():]
+        else:
+            rest = rest.lstrip(" \t")
+            if not rest.startswith("}"):
+                rest = f"  {rest}"
+        new_content = f"{content[:brace]}\n{block}{rest}"
         return make_patch(stack.path, "modify", stack.existing, new_content)
 
 

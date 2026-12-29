@@ -206,9 +206,11 @@ export default function AgentPage() {
             Issues
           </h2>
           <ul className="mt-7 max-w-3xl space-y-9">
-            {problems.map((f) => (
+            {/* The same check on several hosts is several findings with one id,
+                so the id alone is not a unique key. */}
+            {problems.map((f, i) => (
               <FindingRow
-                key={f.id}
+                key={`${f.id}-${i}`}
                 finding={f}
                 scanId={scanId}
                 isRepoScan={agentName.startsWith("repo-")}

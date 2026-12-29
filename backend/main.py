@@ -530,7 +530,7 @@ async def github_webhook(request: Request) -> dict:
     body = await request.body()
     expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
     supplied = request.headers.get("x-hub-signature-256", "")
-    if not hmac.compare_digest(expected, supplied):
+    if not hmac.compare_digest(expected.encode(), supplied.encode()):
         raise HTTPException(status_code=401, detail="Invalid signature.")
 
     event = request.headers.get("x-github-event", "")

@@ -22,11 +22,11 @@ imports, installs, or executes a single line of the scanned repo's code.
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 import shutil
 import tarfile
 import tempfile
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -55,6 +55,11 @@ MAX_REPO_SIZE_KB = 50_000  # GitHub's reported on-disk repo size, ~50 MB
 MAX_TOTAL_EXTRACTED_BYTES = 100_000_000  # ~100 MB uncompressed
 MAX_FILE_COUNT = 5_000
 MAX_INDIVIDUAL_FILE_BYTES = 5_000_000  # ~5 MB, single file
+# Everything in the archive, extracted or not. Skipping a file still means
+# decompressing past it, and git stores a thousand copies of one huge file as
+# one, so a tiny repository can unpack to many gigabytes of skipped data.
+MAX_TOTAL_SCANNED_BYTES = 1_000_000_000  # ~1 GB uncompressed
+MAX_MEMBER_COUNT = 100_000
 # The tarball is one gzip of the files at a single commit; `MAX_REPO_SIZE_KB`
 # bounds the whole history, so a tarball this big means the size GitHub
 # reported was stale or wrong. Checked live during the download, not just
@@ -79,9 +84,9 @@ BINARY_EXTENSIONS = {
 }
 
 
-def _github_headers() -> dict[str, str]:
+def _github_headers(client: httpx.AsyncClient) -> dict[str, str]:
     """See `github_api.public_api_headers`: the optional API token, per request."""
-    return public_api_headers()
+    return public_api_headers(client)
 
 
 def _raise_for_github_status(response: httpx.Response) -> None:
@@ -152,7 +157,7 @@ async def fetch_repo(
     directory is removed on the way out no matter how the block exits,
     including when a guard below raises partway through.
     """
-    meta_response = await client.get(f"{GITHUB_API}/repos/{owner}/{repo}", headers=_github_headers())
+    meta_response = await client.get(f"{GITHUB_API}/repos/{owner}/{repo}", headers=_github_headers(client))
     if meta_response.status_code == 404:
         raise ValueError(f"GitHub repo {owner}/{repo} not found")
     _raise_for_github_status(meta_response)
@@ -185,7 +190,7 @@ async def fetch_repo(
         except TimeoutError:
             raise ValueError(f"{owner}/{repo} took too long to download") from None
 
-        _extract_tarball(tarball_path, root)
+        await _extract_off_loop(tarball_path, root)
         # The extracted tree is all the agents read; don't keep a second
         # copy of the repo on disk for the rest of the scan.
         tarball_path.unlink(missing_ok=True)
@@ -214,7 +219,7 @@ async def _download_tarball(
     # follow_redirects=True here (unlike exposure.py's checks) is correct:
     # GitHub's tarball endpoint always 302s to codeload.github.com, and
     # following that is the whole point of this request.
-    async with client.stream("GET", url, headers=_github_headers(), follow_redirects=True) as response:
+    async with client.stream("GET", url, headers=_github_headers(client), follow_redirects=True) as response:
         if response.status_code == 404:
             raise ValueError(f"Ref {ref!r} not found in {owner}/{repo}")
         _raise_for_github_status(response)
@@ -232,7 +237,25 @@ async def _download_tarball(
                 out.write(chunk)
 
 
-def _extract_tarball(tarball: Path, dest: Path) -> None:
+async def _extract_off_loop(tarball: Path, dest: Path) -> None:
+    """Run `_extract_tarball` on a worker thread, so unpacking one person's
+    repository doesn't freeze everyone else's requests.
+
+    A thread can't be cancelled, so a cancelled scan tells it to stop and waits
+    until it has: otherwise it would go on writing files into a directory
+    `fetch_repo` is deleting.
+    """
+    stop = threading.Event()
+    work = asyncio.ensure_future(asyncio.to_thread(_extract_tarball, tarball, dest, stop))
+    try:
+        await asyncio.shield(work)
+    except asyncio.CancelledError:
+        stop.set()
+        await asyncio.gather(work, return_exceptions=True)
+        raise
+
+
+def _extract_tarball(tarball: Path, dest: Path, stop: threading.Event | None = None) -> None:
     """Extract a GitHub tarball into `dest`, skipping build/dependency
     directories and binaries, and refusing to extract anything that would
     blow past the file-count / total-size / per-file-size guards.
@@ -241,11 +264,20 @@ def _extract_tarball(tarball: Path, dest: Path) -> None:
     `../../etc/passwd`-style path-traversal tar entry -- confirmed running
     on the Python 3.13 interpreter this project's venv uses.
     """
+    too_much = ValueError("Repository has too many/too large files to scan safely")
     total_bytes = 0
     file_count = 0
+    scanned_bytes = 0
 
     with tarfile.open(tarball, mode="r:gz") as tar:
-        for member in tar.getmembers():
+        # Iterated, not `getmembers()`, which decompresses the whole archive
+        # before the first limit below could stop it.
+        for member_count, member in enumerate(tar, start=1):
+            if stop is not None and stop.is_set():
+                return
+            scanned_bytes += member.size
+            if scanned_bytes > MAX_TOTAL_SCANNED_BYTES or member_count > MAX_MEMBER_COUNT:
+                raise too_much
             if not member.isfile():
                 continue
 
@@ -267,7 +299,7 @@ def _extract_tarball(tarball: Path, dest: Path) -> None:
             file_count += 1
             total_bytes += member.size
             if file_count > MAX_FILE_COUNT or total_bytes > MAX_TOTAL_EXTRACTED_BYTES:
-                raise ValueError("Repository has too many/too large files to scan safely")
+                raise too_much
 
             member.name = rel_path.as_posix()
             tar.extract(member, path=dest, filter="data")

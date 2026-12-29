@@ -87,7 +87,7 @@ async def test_download_is_written_to_disk_not_held_in_memory(work_dirs, monkeyp
     far below that. (Extraction is stubbed: this is about the download.)"""
     chunk = b"\0" * (1024 * 1024)
     sizes: list[int] = []
-    monkeypatch.setattr(fetch, "_extract_tarball", lambda tarball, dest: sizes.append(tarball.stat().st_size))
+    monkeypatch.setattr(fetch, "_extract_tarball", lambda tarball, dest, stop=None: sizes.append(tarball.stat().st_size))
 
     async with github(lambda: httpx.Response(200, stream=ChunkedBody(chunk for _ in range(40)))) as client:
         tracemalloc.start()

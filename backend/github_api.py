@@ -26,7 +26,7 @@ class GitHubUnavailable(Exception):
         self.status = status
 
 
-def public_api_headers() -> dict[str, str]:
+def public_api_headers(client: httpx.AsyncClient | None = None) -> dict[str, str]:
     """Credentials for GitHub's API, only when `SENTINELS_GITHUB_API_TOKEN` is set.
 
     Without one, every request counts against GitHub's limit for anonymous
@@ -36,10 +36,17 @@ def public_api_headers() -> dict[str, str]:
     token alone; a fine-grained token with no permissions reads public
     repositories and nothing else.
 
+    Pass the `client` the request goes out on. If it already carries an
+    `Authorization` (an installation token, when applying or verifying a fix),
+    that one is kept: it can see the private repositories this token can't, and
+    a per-request header would silently replace it.
+
     Sent per request, never set on a client: the same clients also talk to other
     hosts (OSV, Docker Hub), which must not receive it. httpx drops an
     `Authorization` header on a redirect to another origin.
     """
+    if client is not None and "authorization" in client.headers:
+        return {}
     token = os.environ.get("SENTINELS_GITHUB_API_TOKEN", "").strip()
     return {"Authorization": f"Bearer {token}"} if token else {}
 

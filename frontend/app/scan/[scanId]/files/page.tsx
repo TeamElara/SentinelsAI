@@ -29,6 +29,7 @@ export default function FilesPage() {
         setFiles(fileEntries);
         setFindings(report.findings);
       })
+      .catch(() => {}) // the empty state below covers it
       .finally(() => setLoading(false));
   }, [scanId]);
 

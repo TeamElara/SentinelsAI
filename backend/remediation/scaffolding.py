@@ -310,7 +310,7 @@ _CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
 _SCAFFOLD_SCRIPTS = ["lint", "test", "build"]
 
 
-def _ci_workflow_yaml(scripts: list[str]) -> str:
+def _ci_workflow_yaml(scripts: list[str], branch: str) -> str:
     steps = [
         "      - uses: actions/checkout@v4",
         "      - uses: actions/setup-node@v4",
@@ -324,7 +324,7 @@ def _ci_workflow_yaml(scripts: list[str]) -> str:
         "\n"
         "on:\n"
         "  push:\n"
-        "    branches: [main]\n"
+        f"    branches: [{branch}]\n"
         "  pull_request:\n"
         "\n"
         "jobs:\n"
@@ -368,7 +368,13 @@ class CiScaffoldFixer(Fixer):
         if not wired:
             return None  # nothing real to run -- a bare `npm ci` isn't a CI check
 
-        content = _ci_workflow_yaml(wired)
+        # The generated job runs `npm ci`, which fails outright without a
+        # package-lock.json: a yarn or pnpm project would get a CI that is red
+        # from its first run.
+        if not await files.exists("package-lock.json"):
+            return None
+
+        content = _ci_workflow_yaml(wired, files.ref)
         patch = make_patch(_CI_WORKFLOW_PATH, "create", None, content)
         return FixPlan(
             finding_key=finding.id,

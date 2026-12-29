@@ -11,6 +11,7 @@ from `AgentResult.model_dump_json()`, not by eyeballing finding text.
 """
 from __future__ import annotations
 
+import asyncio
 import math
 import re
 from scan_coverage import record
@@ -69,6 +70,25 @@ def _mask(secret: str) -> str:
     return f"{secret[:4]}...{secret[-4:]}"
 
 
+# A quoted value given to a secret-sounding name, anywhere on a line.
+_INLINE_SECRET_RE = re.compile(
+    r"""(\w*(?:key|secret|token|password|passwd|pwd|credential|auth)\w*["']?\s*[:=]\s*)(["'])(.+?)\2""",
+    re.IGNORECASE,
+)
+_URL_PASSWORD_RE = re.compile(r"(://[^\s:/@]*:)[^\s/@]+(@)")
+
+
+def redact_secrets(line: str) -> str:
+    """A source line that is safe to quote in a report: known key shapes,
+    values of secret-named variables and passwords in URLs are masked. For
+    agents that quote code for some *other* reason, where the line may happen
+    to hold a credential too."""
+    for _, _, pattern in _PROVIDER_PATTERNS:
+        line = pattern.sub(lambda m: _mask(m.group(0)), line)
+    line = _INLINE_SECRET_RE.sub(r"\1\2***\2", line)
+    return _URL_PASSWORD_RE.sub(r"\1***\2", line)
+
+
 def _shannon_entropy(s: str) -> float:
     if not s:
         return 0.0
@@ -99,21 +119,27 @@ class SecretsAgent(BaseRepoAgent):
             if basename in _EXCLUDED_ENV_FILES:
                 continue
 
-            try:
-                text = repo_file.abs_path.read_text(encoding="utf-8", errors="ignore")
-            except (UnicodeDecodeError, OSError):
-                record(repo_file.path, "unavailable", "Source file could not be read.")
-                continue
-
-            findings.extend(self._provider_matches(repo_file, text))
-            if _ENV_SHAPED_RE.match(basename):
-                findings.append(self._env_file_finding(repo_file))
-            if basename not in _LOCKFILE_NAMES:
-                findings.extend(self._generic_entropy_matches(repo_file, text))
+            # On a worker thread: matching is pure CPU, and on the event loop a
+            # large repository would freeze every other request meanwhile.
+            findings.extend(await asyncio.to_thread(self._scan_file, repo_file, basename))
 
         if len(findings) > _MAX_FINDINGS:
             record("Secrets findings budget", "partial", "Finding limit truncated the output.")
         return findings[:_MAX_FINDINGS]
+
+    def _scan_file(self, repo_file: RepoFile, basename: str) -> list[Finding]:
+        try:
+            text = repo_file.abs_path.read_text(encoding="utf-8", errors="ignore")
+        except (UnicodeDecodeError, OSError):
+            record(repo_file.path, "unavailable", "Source file could not be read.")
+            return []
+
+        findings = self._provider_matches(repo_file, text)
+        if _ENV_SHAPED_RE.match(basename):
+            findings.append(self._env_file_finding(repo_file))
+        if basename not in _LOCKFILE_NAMES:
+            findings.extend(self._generic_entropy_matches(repo_file, text))
+        return findings
 
     def _provider_matches(self, repo_file: RepoFile, text: str) -> list[Finding]:
         file_slug = repo_file.path.replace("/", "-")

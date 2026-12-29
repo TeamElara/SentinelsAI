@@ -35,11 +35,20 @@ class SourceFile:
     sha: str       # blob SHA -- the drift anchor
 
 
+async def _get(client: httpx.AsyncClient, url: str, **kwargs) -> httpx.Response:
+    """`client.get`, with "GitHub didn't answer" as the same `GitHubUnavailable`
+    a refused read raises, so no caller has to handle two kinds of failure."""
+    try:
+        return await client.get(url, **kwargs)
+    except httpx.HTTPError as exc:
+        raise GitHubUnavailable("Could not reach GitHub. Try again in a minute.", 502) from exc
+
+
 async def resolve_default_ref(client: httpx.AsyncClient, owner: str, repo: str) -> str:
     """The branch a bare GitHub URL (no `/tree/<ref>`) actually points at --
     the same lookup `repo/fetch.py`'s `fetch_repo` makes, kept separate here
     since this module never touches the tarball path."""
-    response = await client.get(f"{GITHUB_API}/repos/{owner}/{repo}", headers=public_api_headers())
+    response = await _get(client, f"{GITHUB_API}/repos/{owner}/{repo}", headers=public_api_headers(client))
     if response.status_code == 404:
         raise GitHubUnavailable(f"GitHub can't find {owner}/{repo}, or it is private.", 404)
     check_response(response, what=f"{owner}/{repo}")
@@ -53,10 +62,11 @@ async def get_file(
     exist at `ref` -- a Finding can point at a file since deleted or
     renamed, and a Fixer treats that as "nothing left to fix", not a crash.
     """
-    response = await client.get(
+    response = await _get(
+        client,
         f"{GITHUB_API}/repos/{owner}/{repo}/contents/{path}",
         params={"ref": ref},
-        headers=public_api_headers(),
+        headers=public_api_headers(client),
     )
     if response.status_code == 404:
         return None
@@ -82,8 +92,9 @@ async def resolve_ref_sha(
     stays offline-testable and only this one needs a mocked transport
     (PLAN-v5.md conflict #3: "Tag -> SHA resolution needs the network").
     """
-    response = await client.get(
-        f"{GITHUB_API}/repos/{owner}/{repo}/commits/{ref}", headers=public_api_headers()
+    response = await _get(
+        client,
+        f"{GITHUB_API}/repos/{owner}/{repo}/commits/{ref}", headers=public_api_headers(client)
     )
     if response.status_code == 404:
         return None
@@ -106,6 +117,21 @@ class FileSource:
         """Current content + blob SHA for `path` in the repo this
         FileSource is bound to."""
         return await get_file(self.client, self.owner, self.repo, path, self.ref)
+
+    async def exists(self, path: str) -> bool:
+        """Whether `path` is there at all. `get` can't say for a file over
+        1 MB (a lockfile, often): GitHub leaves its content out, so it reads
+        as None."""
+        response = await _get(
+            self.client,
+            f"{GITHUB_API}/repos/{self.owner}/{self.repo}/contents/{path}",
+            params={"ref": self.ref},
+            headers=public_api_headers(self.client),
+        )
+        if response.status_code == 404:
+            return False
+        check_response(response, what=f"{self.owner}/{self.repo}")
+        return True
 
     async def resolve_sha(self, owner: str, repo: str, ref: str) -> str | None:
         """Resolve a ref on any repo (not necessarily the bound one) to its

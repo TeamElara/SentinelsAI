@@ -98,7 +98,7 @@ def token_from_cookie(raw: str, secret: str) -> str | None:
     token, separator, signature = raw.partition(_SEPARATOR)
     if not separator or not token or not signature:
         return None
-    if not hmac.compare_digest(signature, _sign(token, secret)):
+    if not hmac.compare_digest(signature.encode(), _sign(token, secret).encode()):
         return None
     return token
 

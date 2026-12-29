@@ -194,7 +194,8 @@ export async function fetchMe(): Promise<SessionUser | null> {
 
 /** Revoke the current session and clear its cookie. */
 export async function logout(): Promise<void> {
-  await fetch(`${API_BASE}/auth/logout`, withAuth({ method: "POST" }));
+  const res = await fetch(`${API_BASE}/auth/logout`, withAuth({ method: "POST" }));
+  if (!res.ok) throw new ApiError(`Couldn't sign out (${res.status})`, res.status);
 }
 
 /** The URL to send the browser to for "Sign in with GitHub". */
@@ -232,7 +233,7 @@ export async function fetchScan(scanId: string): Promise<ScanReport> {
     withAuth(),
   );
   checkAuth(res);
-  if (!res.ok) throw new Error(`Scan not found (${res.status})`);
+  if (!res.ok) await raiseApiError(res, `Couldn't load this scan (${res.status})`);
   return res.json() as Promise<ScanReport>;
 }
 

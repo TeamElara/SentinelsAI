@@ -8,17 +8,32 @@ message claiming to be from this domain.
 from __future__ import annotations
 
 import asyncio
-import re
 from urllib.parse import urlsplit
 
 import dns.resolver
 
 from agents.base import BaseAgent, ScanContext
+from net.policy import parse_ip_literal
 from models import EvidenceKind, Finding, Severity, Status
 
 OWASP_MISCONFIG = "A05:2021 - Security Misconfiguration"
 
-_POLICY_RE = re.compile(r"p\s*=\s*(\w+)", re.IGNORECASE)
+
+def _dmarc_tags(record: str) -> dict[str, str]:
+    """`v=DMARC1; p=reject; sp=none` -> `{"v": "dmarc1", "p": "reject", ...}`."""
+    pairs = (part.partition("=") for part in record.split(";"))
+    return {name.strip().lower(): value.strip().lower() for name, _, value in pairs if value.strip()}
+
+
+def _dmarc_domains(hostname: str) -> list[str]:
+    """Where a DMARC policy for this host may live, nearest first: the host,
+    then each parent domain, stopping before the bare top-level domain. A
+    receiving server looks above the host too, so only checking the host
+    itself reports a protected domain's every subdomain as unprotected."""
+    if parse_ip_literal(hostname) is not None:
+        return [hostname]
+    labels = hostname.split(".")
+    return [".".join(labels[i:]) for i in range(max(1, len(labels) - 1))]
 
 
 def _query_txt(name: str) -> list[str]:
@@ -77,6 +92,11 @@ class DNSAgent(BaseAgent):
     async def _check_spf(self, hostname: str) -> Finding:
         records = await asyncio.to_thread(_query_txt, hostname)
         spf = _find_record(records, "v=spf1")
+        # Mail is sent as example.com, not www.example.com, so a www address
+        # is judged by the domain it belongs to.
+        if spf is None and hostname.startswith("www."):
+            hostname = hostname.removeprefix("www.")
+            spf = _find_record(await asyncio.to_thread(_query_txt, hostname), "v=spf1")
 
         if spf is None:
             no_spf_text = f"No TXT record starting with 'v=spf1' at {hostname}."
@@ -193,8 +213,14 @@ class DNSAgent(BaseAgent):
         )
 
     async def _check_dmarc(self, hostname: str) -> Finding:
-        records = await asyncio.to_thread(_query_txt, f"_dmarc.{hostname}")
-        dmarc = _find_record(records, "v=DMARC1")
+        dmarc = None
+        found_at = hostname
+        for domain in _dmarc_domains(hostname):
+            records = await asyncio.to_thread(_query_txt, f"_dmarc.{domain}")
+            dmarc = _find_record(records, "v=DMARC1")
+            if dmarc is not None:
+                found_at = domain
+                break
 
         if dmarc is None:
             no_dmarc_text = f"No TXT record starting with 'v=DMARC1' at _dmarc.{hostname}."
@@ -223,9 +249,10 @@ class DNSAgent(BaseAgent):
                 ],
             )
 
-        dmarc_evidence = [self.evidence(EvidenceKind.DNS_RECORD, f"DMARC record at _dmarc.{hostname}", dmarc)]
-        policy_match = _POLICY_RE.search(dmarc)
-        policy = policy_match.group(1).lower() if policy_match else None
+        dmarc_evidence = [self.evidence(EvidenceKind.DNS_RECORD, f"DMARC record at _dmarc.{found_at}", dmarc)]
+        tags = _dmarc_tags(dmarc)
+        # `sp` is the policy for subdomains, when the record comes from above.
+        policy = (tags.get("sp") if found_at != hostname else None) or tags.get("p")
 
         if policy is None or policy == "none":
             return Finding(
